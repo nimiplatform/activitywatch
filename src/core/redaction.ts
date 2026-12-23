@@ -18,7 +18,7 @@ const URL_WITH_PATH_OR_QUERY_RE =
 const AUTH_HEADER_RE =
   /\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"<>]{4,}/giu;
 const SECRET_TOKEN_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|(?:access_token|refresh_token|id_token|token|secret|apikey|api_key|passwd|password|pwd|session_id|sessionid|auth)[=:\s]+[A-Za-z0-9._~+/=-]{4,}|\d{3}-\d{2}-\d{4}|\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/giu;
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|bearer\s+[A-Za-z0-9._~+/=-]{4,}|basic\s+[A-Za-z0-9._~+/=-]{8,}|(?:access_token|refresh_token|id_token|token|secret|apikey|api_key|passwd|password|pwd|session_id|sessionid|auth)[=:\s]+[A-Za-z0-9._~+/=-]{4,}|\d{3}-\d{2}-\d{4}|\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/giu;
 
 export const DEFAULT_REDACTION_SETTINGS: RedactionSettings = {
   enabled: true,

@@ -30,6 +30,17 @@ describe('Privacy PII Redaction & ActivityWatch Bucket Portability', () => {
     expect(result.redactionsCount).toBeGreaterThanOrEqual(5);
   });
 
+  it('redacts short standalone Bearer tokens and emails in window titles', () => {
+    const raw = 'DM with secret@example.com about Bearer tok_123';
+    const result = redactText(raw, DEFAULT_REDACTION_SETTINGS);
+
+    expect(result.text).not.toContain('secret@example.com');
+    expect(result.text).not.toContain('tok_123');
+    expect(result.text).toContain('[REDACTED_EMAIL]');
+    expect(result.text).toContain('[REDACTED_SECRET]');
+    expect(result.redactionsCount).toBe(2);
+  });
+
   it('leaves text untouched when redaction is disabled for preview/export', () => {
     const raw = 'alice@example.test — https://example.test/private?x=1';
     const res = redactText(raw, {
