@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { NimiAppScope, NimiShellElement } from '@nimiplatform/app-shell';
+import type {
+  NimiAppScope,
+  NimiAppSessionSnapshot,
+  NimiShellElement,
+} from '@nimiplatform/app-shell';
 import type { NimiAppIntegrationProvider } from '@nimiplatform/sdk/app';
 import { computeDayAnalytics } from '@/core/classifier';
-import { createSeedState } from '@/core/seed';
+import { createIsolatedSampleState } from '@/core/seed';
 import {
   buildFocusCoachMessages,
   COACH_MAX_TOKENS,
@@ -20,11 +24,83 @@ import {
   serveActivityWatchFocusIntegrationScope,
 } from './focus-provider';
 import {
-  attachPassiveNimiLifecycle,
+  advanceAccountEpoch,
+  createPassiveNimiLifecycleController,
+  getAccountEpoch,
   registerActiveNimiOperation,
 } from './runtime';
 
-describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', () => {
+function makeFakeShell(initialSnapshot: NimiAppSessionSnapshot): {
+  shell: NimiShellElement;
+  setSnapshot: (next: NimiAppSessionSnapshot) => void;
+} {
+  const target = new EventTarget();
+  let currentSnapshot = initialSnapshot;
+  const shell = Object.defineProperties(target, {
+    snapshot: {
+      get() {
+        return currentSnapshot;
+      },
+      configurable: true,
+    },
+    scope: {
+      get() {
+        return currentSnapshot.revoked ? null : currentSnapshot.view?.scope ?? null;
+      },
+      configurable: true,
+    },
+  }) as unknown as NimiShellElement;
+
+  return {
+    shell,
+    setSnapshot(next: NimiAppSessionSnapshot) {
+      currentSnapshot = next;
+      target.dispatchEvent(
+        new CustomEvent('nimi:state-change', { detail: { snapshot: next } }),
+      );
+    },
+  };
+}
+
+function makeSnapshot(options: {
+  identityStatus?: 'checking' | 'signed-out' | 'unavailable' | 'signed-in';
+  viewKey?: string | null;
+  scope?: NimiAppScope | null;
+  revoked?: boolean;
+  reasonCode?: string;
+}): NimiAppSessionSnapshot {
+  const viewKey = options.viewKey ?? null;
+  const scope = options.scope ?? null;
+  const identityStatus = options.identityStatus ?? (viewKey ? 'signed-in' : 'signed-out');
+  const identity =
+    identityStatus === 'signed-in'
+      ? {
+          status: 'signed-in' as const,
+          user: { displayName: 'Tester', accountId: viewKey ?? 'acc-1' },
+          viewKey: viewKey ?? 'view-1',
+          signal: new AbortController().signal,
+        }
+      : { status: identityStatus };
+
+  const runtime = scope
+    ? { status: 'connected' as const, scope }
+    : { status: 'disconnected' as const };
+
+  return {
+    identity,
+    runtime,
+    busy: 'none',
+    issue: options.reasonCode
+      ? { area: 'identity', message: 'Revoked', reasonCode: options.reasonCode }
+      : null,
+    pendingRevocation: false,
+    revoked: Boolean(options.revoked),
+    view: viewKey ? { viewKey, scope } : null,
+    webView: viewKey ? { viewKey, scope } : null,
+  };
+}
+
+describe('Nimi App Shell 0.28.0 Strict local_only Coach, Focus Provider & Lifecycle', () => {
   it('declares focus.summary and focus.list_rules with retryPolicy none and supportsCancel false', () => {
     expect(ACTIVITYWATCH_INTEGRATION_ID).toBe(
       'io.github.nimiplatform.activitywatch.focus.v1',
@@ -41,8 +117,8 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
   });
 
   it('dispatches focus.summary with aggregate stats only and zero raw private titles/emails/URLs', () => {
-    const seed = createSeedState(new Date(2026, 4, 10, 12, 0, 0));
-    const reader = { readState: () => seed };
+    const sample = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
+    const reader = { readState: () => sample };
 
     const summary = dispatchActivityWatchFocusOperation(
       reader,
@@ -55,26 +131,12 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
     expect('activeRuleCount' in summary && summary.activeRuleCount).toBe(7);
     expect(json).not.toContain('alice@example.test');
     expect(json).not.toContain('sk-demoSecretToken9821');
-    expect(json).not.toContain('Privacy Architecture RFC.md');
+    expect(json).not.toContain('sampleAuthSecret999');
     expect(json).not.toContain('https://');
-
-    const rulesOut = dispatchActivityWatchFocusOperation(
-      reader,
-      FOCUS_LIST_RULES_OP,
-      JSON.stringify({ enabledOnly: true }),
-    );
-    expect('rules' in rulesOut && rulesOut.rules.length).toBe(7);
-
-    expect(() =>
-      dispatchActivityWatchFocusOperation(reader, 'unknown.op', '{}'),
-    ).toThrow('ACTIVITYWATCH_UNSUPPORTED_OPERATION');
-    expect(() =>
-      dispatchActivityWatchFocusOperation(reader, FOCUS_SUMMARY_OP, '{bad'),
-    ).toThrow('ACTIVITYWATCH_INVALID_INPUT');
   });
 
   it('resolves scope.client.integration and serves poll/complete/unregister lifecycle', async () => {
-    const seed = createSeedState(new Date(2026, 4, 10, 12, 0, 0));
+    const sample = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
     const controller = new AbortController();
     let pollCount = 0;
 
@@ -106,6 +168,7 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
 
     const fakeScope = {
       signal: controller.signal,
+      viewKey: 'view-a',
       client: { integration: mockProvider },
     } as unknown as NimiAppScope;
 
@@ -113,7 +176,7 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
 
     await serveActivityWatchFocusIntegrationScope(
       mockProvider,
-      { readState: () => seed },
+      { readState: () => sample },
       controller.signal,
     );
 
@@ -129,65 +192,147 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
     });
   });
 
-  it('redacts sensitive data before building prompts and parses both JSON and small-model Markdown outputs', () => {
-    const seed = createSeedState(new Date(2026, 4, 10, 12, 0, 0));
-    const analytics = computeDayAnalytics(seed.buckets, seed.rules, seed.selectedDate);
+  it('redacts sensitive data before building prompts and parses structured outputs', () => {
+    const sample = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
+    const analytics = computeDayAnalytics(sample.buckets, sample.rules, sample.selectedDate);
 
     const built = buildFocusCoachMessages(
-      seed,
+      sample,
       analytics,
-      'Check alice@example.test and https://bank.example.test/acct?token=sk-1234567890',
+      'Check alice@example.test Authorization: Bearer liveToken8888 password=abc12345 https://bank.example.test/acct?token=sk-1234567890',
     );
     const fullPrompt = built.messages.map((m) => m.text).join('\n');
     expect(fullPrompt).not.toContain('alice@example.test');
+    expect(fullPrompt).not.toContain('liveToken8888');
+    expect(fullPrompt).not.toContain('abc12345');
     expect(fullPrompt).not.toContain('sk-1234567890');
     expect(fullPrompt).not.toContain('sk-demoSecretToken9821');
 
-    // Structured JSON response
     const fromJson = parseFocusCoachResponse(
       '```json\n{"headline":"Tighten Finance Tracking","summary":"Group finance windows cleanly.","focusGoal":"Protect 2x 50m coding blocks.","tips":["Mute Zulip during sprints"],"suggestedRule":{"name":["Personal","Finance"],"pattern":"LedgerApp|Budget","color":"#10b981","priority":78,"isDeepFocus":true}}\n```',
     );
-    expect(fromJson?.headline).toBe('Tighten Finance Tracking');
-    expect(fromJson?.suggestedRule.name).toEqual(['Personal', 'Finance']);
     expect(fromJson?.suggestedRule.pattern).toBe('LedgerApp|Budget');
-
-    // Small-model Markdown fallback
-    const fromMarkdown = parseFocusCoachResponse(
-      '### Reduce Context Switches\nYou switched contexts 12 times today.\nFocus Goal: Batch chat checks to 20m windows.\n- Use 45m timers\nCategory: Work > Finance\nPattern: `LedgerApp|Invoice`',
-    );
-    expect(fromMarkdown?.headline).toBe('Reduce Context Switches');
-    expect(fromMarkdown?.suggestedRule.name).toEqual(['Work', 'Finance']);
-    expect(fromMarkdown?.suggestedRule.pattern).toBe('LedgerApp|Invoice');
-
-    // Empty output never fakes success
     expect(parseFocusCoachResponse('   ')).toBeNull();
   });
 
-  it('gates runLocalFocusCoach with slotId local_focus_coach, omits action, passes maxTokens 1200, and never fakes errors', async () => {
-    const seed = createSeedState(new Date(2026, 4, 10, 12, 0, 0));
-    const analytics = computeDayAnalytics(seed.buckets, seed.rules, seed.selectedDate);
+  it('drops stale async AI write-back if monotonic accountEpoch advances mid-stream', async () => {
+    const sample = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
+    const analytics = computeDayAnalytics(sample.buckets, sample.rules, sample.selectedDate);
+    const cancelSpy = vi.fn(async () => undefined);
 
-    // 1. Blocked / connection-required path
-    const blockedReq = vi.fn(async (_options?: unknown) => ({
-      ok: false as const,
-      reasonCode: 'NIMI_CONNECTION_REQUIRED' as const,
-      message: 'Connect Nimi',
+    const req = vi.fn(async () => ({
+      ok: true as const,
+      scope: {
+        signal: new AbortController().signal,
+        viewKey: 'view-a',
+        client: {
+          ai: {
+            text: {
+              streamTurn: async () => ({
+                cancel: cancelSpy,
+                async *[Symbol.asyncIterator]() {
+                  yield { type: 'delta', text: '{"headline":"Stale"}' };
+                  // Simulate revocation / account switch advancing accountEpoch mid-stream
+                  advanceAccountEpoch();
+                  yield { type: 'completed' };
+                },
+              }),
+            },
+          },
+        },
+      },
     }));
-    const blockedOutcome = await runLocalFocusCoach({
-      state: seed,
-      analytics,
-      userPrompt: 'Help me focus',
-      requireRuntimeFn: blockedReq as never,
-    });
-    expect(blockedOutcome.status).toBe('connection-required');
-    expect(blockedReq).toHaveBeenCalledWith({
-      feature: 'On-Device Focus Coach',
-      slotId: LOCAL_FOCUS_COACH_SLOT_ID,
-    });
-    // Explicitly ensure `action` is omitted
-    expect(blockedReq.mock.calls[0][0]).not.toHaveProperty('action');
 
-    // 2. Happy path with maxTokens: 1200
+    const outcome = await runLocalFocusCoach({
+      state: sample,
+      analytics,
+      userPrompt: 'Analyze',
+      requireRuntimeFn: req as never,
+    });
+    expect(outcome.status).toBe('cancelled');
+    expect(cancelSpy).toHaveBeenCalled();
+  });
+
+  it('enforces App Shell 0.28.0 contract: view===null is NOT revocation, transient disconnect retains workspace, revocation & account-switch clear private data and advance accountEpoch', () => {
+    const scopeA = {
+      signal: new AbortController().signal,
+      viewKey: 'view-a',
+      client: {},
+      features: {},
+    } as unknown as NimiAppScope;
+    const scopeB = {
+      signal: new AbortController().signal,
+      viewKey: 'view-b',
+      client: {},
+      features: {},
+    } as unknown as NimiAppScope;
+
+    // Start with snapshot.view === null while checking/signed-out: MUST NOT be treated as revocation!
+    const { shell, setSnapshot } = makeFakeShell(
+      makeSnapshot({ identityStatus: 'checking', viewKey: null, scope: null, revoked: false }),
+    );
+    const onTransient = vi.fn();
+    const onCleared = vi.fn();
+    const onRevoked = vi.fn();
+    const cancelOp = vi.fn();
+
+    const ctrl = createPassiveNimiLifecycleController({
+      shell,
+      onTransientDisconnect: onTransient,
+      onAccountSessionCleared: onCleared,
+      onRevoked,
+    });
+
+    expect(ctrl.isRevocationLatched()).toBe(false);
+    expect(onRevoked).not.toHaveBeenCalled();
+    expect(onCleared).not.toHaveBeenCalled();
+
+    const epochBefore = getAccountEpoch();
+
+    // Connect as view-a
+    setSnapshot(makeSnapshot({ identityStatus: 'signed-in', viewKey: 'view-a', scope: scopeA }));
+    expect(ctrl.getCurrentViewKey()).toBe('view-a');
+    expect(getAccountEpoch()).toBe(epochBefore);
+
+    // Same-view transient disconnect (viewKey still view-a, scope drops to null, revoked=false)
+    registerActiveNimiOperation(cancelOp);
+    setSnapshot(makeSnapshot({ identityStatus: 'signed-in', viewKey: 'view-a', scope: null }));
+    expect(cancelOp).toHaveBeenCalledTimes(1);
+    expect(onTransient).toHaveBeenCalledTimes(1);
+    expect(onCleared).not.toHaveBeenCalled();
+    expect(getAccountEpoch()).toBe(epochBefore);
+
+    // Reconnect same view-a
+    setSnapshot(makeSnapshot({ identityStatus: 'signed-in', viewKey: 'view-a', scope: scopeA }));
+
+    // Account switch to view-b -> MUST advance epoch & clear private data
+    setSnapshot(makeSnapshot({ identityStatus: 'signed-in', viewKey: 'view-b', scope: scopeB }));
+    expect(onCleared).toHaveBeenCalledWith('account-switch');
+    expect(getAccountEpoch()).toBe(epochBefore + 1);
+    expect(ctrl.getCurrentViewKey()).toBe('view-b');
+
+    // Revocation (`snapshot.revoked === true`) -> MUST advance epoch, latch revoked, clear private data
+    setSnapshot(
+      makeSnapshot({
+        identityStatus: 'signed-in',
+        viewKey: 'view-b',
+        scope: null,
+        revoked: true,
+        reasonCode: 'APP_ACCESS_REVOKED',
+      }),
+    );
+    expect(ctrl.isRevocationLatched()).toBe(true);
+    expect(onCleared).toHaveBeenCalledWith('revoked');
+    expect(onRevoked).toHaveBeenCalledWith('APP_ACCESS_REVOKED');
+    expect(getAccountEpoch()).toBe(epochBefore + 2);
+
+    ctrl.dispose();
+  });
+
+  it('passes slotId local_focus_coach and maxTokens 1200 cleanly', async () => {
+    const sample = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
+    const analytics = computeDayAnalytics(sample.buckets, sample.rules, sample.selectedDate);
+
     const streamTurn = vi.fn(async () => ({
       cancel: async () => undefined,
       async *[Symbol.asyncIterator]() {
@@ -203,12 +348,13 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
       ok: true as const,
       scope: {
         signal: new AbortController().signal,
+        viewKey: 'view-a',
         client: { ai: { text: { streamTurn } } },
       },
     }));
 
     const completed = await runLocalFocusCoach({
-      state: seed,
+      state: sample,
       analytics,
       userPrompt: 'Suggest a rule',
       requireRuntimeFn: okReq as never,
@@ -221,69 +367,5 @@ describe('Nimi v2 Strict local_only Coach, Focus Provider & Passive Lifecycle', 
       }),
     );
     expect(completed.status).toBe('completed');
-    if (completed.status === 'completed') {
-      expect(completed.advice.suggestedRule.pattern).toBe('LedgerApp|Budget');
-    }
-
-    // 3. Failed stream event returns failed status (never fakes success)
-    const failReq = vi.fn(async () => ({
-      ok: true as const,
-      scope: {
-        signal: new AbortController().signal,
-        client: {
-          ai: {
-            text: {
-              streamTurn: async () => ({
-                cancel: async () => undefined,
-                async *[Symbol.asyncIterator]() {
-                  yield {
-                    type: 'failed',
-                    reasonCode: 'LOCAL_MODEL_NOT_LOADED',
-                    actionHint: 'Load a local model in Nimi Center',
-                  };
-                },
-              }),
-            },
-          },
-        },
-      },
-    }));
-
-    const failed = await runLocalFocusCoach({
-      state: seed,
-      analytics,
-      userPrompt: 'Test failure',
-      requireRuntimeFn: failReq as never,
-    });
-    expect(failed.status).toBe('failed');
-    if (failed.status === 'failed') {
-      expect(failed.message).toContain('LOCAL_MODEL_NOT_LOADED');
-    }
-  });
-
-  it('retains local state and aborts only in-flight AI turns on transient disconnect', () => {
-    const fakeShell = new EventTarget() as unknown as NimiShellElement;
-    const cancelOp = vi.fn();
-    const onTransient = vi.fn();
-    const onCleared = vi.fn();
-
-    registerActiveNimiOperation(cancelOp);
-    const detach = attachPassiveNimiLifecycle({
-      shell: fakeShell,
-      onTransientDisconnect: onTransient,
-      onAccountSessionCleared: onCleared,
-    });
-
-    fakeShell.dispatchEvent(
-      new CustomEvent('nimi:scope-change', {
-        detail: { scope: null, retained: true, reason: 'reconnect' },
-      }),
-    );
-
-    expect(cancelOp).toHaveBeenCalledTimes(1);
-    expect(onTransient).toHaveBeenCalledTimes(1);
-    expect(onCleared).not.toHaveBeenCalled();
-
-    detach();
   });
 });

@@ -2,20 +2,17 @@ schema_version: 2
 manifest_role: submitted-input
 profile: standalone
 app_id: io.github.nimiplatform.activitywatch
-public_slug: activitywatch
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: ActivityWatch
-    summary: Privacy-first local-only Time & Focus Observatory with multi-track day timeline scrubbing, live RegExp hierarchical category classification, PII title/URL redaction filters, authentic aw-buckets-export.json portability, and a strictly on-device Local Focus Coach.
+    summary: Native privacy-first ActivityWatch Companion connecting to your local aw-server (/api/0/) via a loopback-allowlisted desktop proxy, with multi-track timelines, RegExp rules, PII scrubbing, offline JSON inspection, and a strictly local_only Focus Coach.
   zh:
-    display_name: ActivityWatch 本地时间与专注观测台
-    summary: 隐私优先的纯本地时间与专注观测台，提供多轨每日时间轴、实时正则层级分类规则引擎、本地敏感标题与 URL 脱敏、ActivityWatch Bucket JSON 导入导出，以及严格端侧运行的本地专注教练。
+    display_name: ActivityWatch 本地时间与专注伴侣
+    summary: 隐私优先的原生桌面 ActivityWatch 伴侣，通过默认仅限本机回环白名单的桌面代理直连本地 aw-server / aw-server-rust REST API（/api/0/），支持多轨时间轴、实时正则分类规则、敏感标题与令牌脱敏、离线 aw-buckets-export.json 检查，以及严格端侧运行的本地专注教练。
 app_access:
   - runtime.consume
   - integration.provide
@@ -23,34 +20,37 @@ ai_slots:
   - slot_id: local_focus_coach
     capability_contract: text.generate
     label: On-Device Focus Coach
-    description: Strictly local-only on-device focus coach that analyzes redacted activity aggregates and proposes ActivityWatch RegExp category rules and deep-focus habits without uploading data to the cloud.
+    description: Strictly local-only focus coach analyzing explicitly selected, PII-redacted activity aggregates and proposing RegExp category rules without cloud upload.
     required: false
     local_only: true
     allowed_routes:
       - local
-remote_access:
-  mode: direct
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (activitywatch-companion/connection.json)
+      purpose: Stores your configured local aw-server URL (loopback http://127.0.0.1:5600 by default) and explicit private-host opt-in flag used by the scoped main-process proxy; does not store raw ActivityWatch event payloads
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (activitywatch-companion/proxy-allowlist.json)
+      purpose: Machine-local allowlist restricting the main-process ActivityWatch proxy strictly to your configured loopback or explicitly authorized private-LAN aw-server origin
+      expected_size_band: Under 64 KiB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4522
-  web:
-    command: pnpm run dev:web
-    local_port: 4522
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/activitywatch-nimi-shell-win32-x64
+      runtime_entry: payload/activitywatch-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/activitywatch-nimi-shell-darwin-arm64
+      runtime_entry: payload/activitywatch-nimi-shell.app/Contents/MacOS/activitywatch-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []

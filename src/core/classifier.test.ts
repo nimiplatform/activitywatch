@@ -8,7 +8,7 @@ import {
   parseCategoryPath,
   testRulesAgainstText,
 } from './classifier';
-import { createSeedState, DEFAULT_CATEGORY_RULES } from './seed';
+import { createIsolatedSampleState, DEFAULT_CATEGORY_RULES } from './seed';
 import {
   AFK_BUCKET_ID,
   UNCATEGORIZED_PATH,
@@ -164,8 +164,8 @@ describe('ActivityWatch RegExp Category Classifier & Analytics', () => {
     expect(analytics.hourlyBuckets[10].deepFocusSeconds).toBe(1800);
   });
 
-  it('reclassifies seed events live when a new rule matches previously uncategorized LedgerApp', () => {
-    const seed = createSeedState(new Date(2026, 4, 10, 12, 0, 0));
+  it('reclassifies isolated sample events live when a new rule matches previously uncategorized LedgerApp', () => {
+    const seed = createIsolatedSampleState(new Date(2026, 4, 10, 12, 0, 0));
     const before = computeDayAnalytics(seed.buckets, seed.rules, seed.selectedDate);
     expect(
       before.categoryBreakdown.some((c) => c.path === UNCATEGORIZED_PATH),

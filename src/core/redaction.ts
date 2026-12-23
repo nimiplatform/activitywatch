@@ -1,4 +1,5 @@
 import {
+  computeDayAnalytics,
   formatCategoryPath,
   formatDurationShort,
   getClassifiedEventsForDate,
@@ -14,8 +15,10 @@ import type {
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu;
 const URL_WITH_PATH_OR_QUERY_RE =
   /\b(https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)(\/[^\s"'<>]*|\?[^\s"'<>]*)/giu;
+const AUTH_HEADER_RE =
+  /\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"<>]{4,}/giu;
 const SECRET_TOKEN_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:token|secret|apikey|api_key|bearer|passwd|password)[=:\s]+[A-Za-z0-9._-]{6,}|\d{3}-\d{2}-\d{4}|\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/giu;
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|(?:access_token|refresh_token|id_token|token|secret|apikey|api_key|passwd|password|pwd|session_id|sessionid|auth)[=:\s]+[A-Za-z0-9._~+/=-]{4,}|\d{3}-\d{2}-\d{4}|\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b/giu;
 
 export const DEFAULT_REDACTION_SETTINGS: RedactionSettings = {
   enabled: true,
@@ -42,6 +45,10 @@ export function redactText(
   let redactionsCount = 0;
 
   if (settings.redactTokensAndKeys) {
+    text = text.replace(AUTH_HEADER_RE, () => {
+      redactionsCount += 1;
+      return '[REDACTED_AUTH_HEADER]';
+    });
     text = text.replace(SECRET_TOKEN_RE, () => {
       redactionsCount += 1;
       return '[REDACTED_SECRET]';
@@ -141,6 +148,7 @@ export function countBucketRedactions(
 export interface PrivacySafeCoachContext {
   readonly privacyContract: 'LOCAL_ONLY_REDACTED_AGGREGATES';
   readonly date: string;
+  readonly scopedBucketIds: readonly string[];
   readonly activeTime: string;
   readonly deepFocusTime: string;
   readonly afkTime: string;
@@ -168,12 +176,13 @@ export interface PrivacySafeCoachContext {
 
 /**
  * Builds a compact, strictly redacted activity digest safe for on-device small models.
- * Always enforces PII redaction even if the user paused preview redaction, so sensitive
- * emails, URL query strings, tokens, and custom private patterns never reach AI prompts.
+ * Always enforces PII redaction (emails, URL paths/queries, Authorization headers, tokens,
+ * passwords, and custom patterns) and scopes strictly to user-selected buckets & date.
  */
 export function buildPrivacySafeCoachContext(
   state: ActivityWatchState,
   analytics: DayAnalytics,
+  options: { readonly selectedBucketIds?: readonly string[] } = {},
 ): PrivacySafeCoachContext {
   const strictSettings: RedactionSettings = {
     enabled: true,
@@ -183,14 +192,33 @@ export function buildPrivacySafeCoachContext(
     customPatterns: state.redaction.customPatterns,
   };
 
+  const allBucketIds = Object.keys(state.buckets);
+  const scopedIds =
+    options.selectedBucketIds !== undefined
+      ? allBucketIds.filter((id) => options.selectedBucketIds!.includes(id))
+      : allBucketIds;
+
+  const scopedRawBuckets: Record<string, AwBucket> = {};
+  for (const id of scopedIds) {
+    const bucket = state.buckets[id];
+    if (bucket) {
+      scopedRawBuckets[id] = bucket;
+    }
+  }
+
   const { buckets: safeBuckets, totalRedactions } = redactBuckets(
-    state.buckets,
+    scopedRawBuckets,
     strictSettings,
   );
+  const effectiveAnalytics =
+    options.selectedBucketIds !== undefined
+      ? computeDayAnalytics(safeBuckets, state.rules, analytics.date)
+      : analytics;
+
   const classified = getClassifiedEventsForDate(
     safeBuckets,
     state.rules,
-    analytics.date,
+    effectiveAnalytics.date,
   );
 
   const appTotals = new Map<string, { seconds: number; category: string }>();
@@ -239,14 +267,15 @@ export function buildPrivacySafeCoachContext(
 
   return {
     privacyContract: 'LOCAL_ONLY_REDACTED_AGGREGATES',
-    date: analytics.date,
-    activeTime: formatDurationShort(analytics.activeSeconds),
-    deepFocusTime: formatDurationShort(analytics.deepFocusSeconds),
-    afkTime: formatDurationShort(analytics.afkSeconds),
-    deepFocusScore: analytics.deepFocusScore,
-    contextSwitches: analytics.contextSwitches,
-    longestFocusStreak: formatDurationShort(analytics.longestFocusStreakSeconds),
-    categories: analytics.categoryBreakdown.slice(0, 8).map((c) => ({
+    date: effectiveAnalytics.date,
+    scopedBucketIds: scopedIds,
+    activeTime: formatDurationShort(effectiveAnalytics.activeSeconds),
+    deepFocusTime: formatDurationShort(effectiveAnalytics.deepFocusSeconds),
+    afkTime: formatDurationShort(effectiveAnalytics.afkSeconds),
+    deepFocusScore: effectiveAnalytics.deepFocusScore,
+    contextSwitches: effectiveAnalytics.contextSwitches,
+    longestFocusStreak: formatDurationShort(effectiveAnalytics.longestFocusStreakSeconds),
+    categories: effectiveAnalytics.categoryBreakdown.slice(0, 8).map((c) => ({
       path: c.path,
       duration: formatDurationShort(c.seconds),
       percent: c.percent,

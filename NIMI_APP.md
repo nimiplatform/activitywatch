@@ -1,23 +1,21 @@
-# ActivityWatch — Local Time & Focus Observatory
+# ActivityWatch — Local Desktop Companion
 
-ActivityWatch is a privacy-first, strictly local-only Time & Focus Observatory inspired by the open-source ActivityWatch desktop tracker. Inspect multi-track daily activity timelines, classify events in real time with hierarchical RegExp category rules, scrub sensitive window titles and URLs before export, import or export authentic `aw-buckets-export.json` archives, log live local focus sessions, and optionally invoke a **strictly on-device (`local_only: true`) Focus Coach** with zero cloud upload.
+ActivityWatch for Nimi is a privacy-first native desktop companion that connects directly to your running local `aw-server` or `aw-server-rust` REST API (`http://127.0.0.1:5600/api/0/`) through a strictly loopback-allowlisted desktop proxy. Inspect real watcher buckets (`aw-watcher-window_*`, `aw-watcher-afk_*`, `aw-watcher-web-*`), classify time with live hierarchical RegExp rules, scrub emails, URLs, passwords, and auth tokens locally, open offline `aw-buckets-export.json` files, and invoke a **strictly on-device (`local_only: true`) Focus Coach** with zero cloud upload.
 
 ## First Steps
 
-1. **Explore the Timeline & Focus Dashboard immediately** — ActivityWatch launches straight into a pre-seeded local demonstration workday across four authentic ActivityWatch watcher buckets (`aw-watcher-window_local`, `aw-watcher-afk_local`, `aw-watcher-web-chrome_local`, and `aw-focus-sessions_local`). No account, remote server, or Nimi sign-in is required to scrub the timeline, inspect category totals, run the focus timer, edit rules, or import/export bucket JSON.
-2. **Track a live local Focus Session** — Enter a task title and app tag in the **Local Focus Session Timer**, press **Start Focus** (or **Log +25m Block**), and log completed sessions directly into `aw-focus-sessions_local` so the timeline, Deep Focus Score, and hourly heatmap update immediately.
-3. **Customize RegExp Category Rules** — Open **Category Rules** to edit hierarchical categories (such as `Work > Coding`, `Work > Writing & Docs`, `Communication`, or `Media & Breaks`), adjust rule priority and Deep Focus flags, and validate any app name, window title, or URL with the **Live Test-String Matcher**.
-4. **Scrub Private Data & Inspect Raw Buckets** — Open **Privacy & Buckets** to enable automatic redaction of email addresses, URL paths/query tokens, API keys, and custom private regex patterns before exporting `aw-buckets-export.json` or consulting the local coach, and purge individual events or custom time ranges anytime.
+1. **Connect to your local ActivityWatch daemon (`aw-server` / `aw-server-rust`)** — Start ActivityWatch (`aw-qt`, `aw-server`, or `aw-server-rust`) on your workstation, verify the loopback URL (`http://127.0.0.1:5600`), and click **Connect & Sync**. The companion calls `GET /api/0/info`, discovers real watcher buckets via `GET /api/0/buckets/`, and loads time-bounded events via `GET /api/0/buckets/<bucket_id>/events`.
+2. **Inspect offline `aw-buckets-export.json` exports** — If `aw-server` is not running yet, the companion honestly reports that no ActivityWatch server was detected (it never substitutes fake live data). You can inspect any real `aw-buckets-export.json` export file offline or explicitly click **Import Isolated Sample Export (JSON)** to try the timeline and redaction tools on a clearly labeled synthetic fixture.
+3. **Customize RegExp Category Rules** — Open **Category Rules** to edit hierarchical categories (`Work > Coding`, `Work > Writing & Docs`, `Communication`, etc.), adjust priority and Deep Focus flags, and test patterns live.
+4. **Scrub Sensitive Titles & URLs** — Open **Privacy & Buckets** to verify automatic redaction of emails, URL query strings/paths, `Authorization` headers, API tokens, passwords, and custom patterns before exporting `aw-buckets-export.json` or running on-device focus analysis.
 
 ## Configuration & Strictly Local-Only Focus Coach (Nimi Runtime)
 
 Click **Focus Coach** in the top bar whenever you want on-demand focus analysis and a suggested ActivityWatch RegExp category rule powered strictly by a local model on your connected Nimi device:
 
-- **Strict `local_only: true` Routing** — The optional `local_focus_coach` AI slot declares `local_only: true` and `allowed_routes: [local]`. Nimi Runtime enforces that inference executes strictly on a local on-device model and never routes activity summaries to cloud or third-party APIs.
-- **Pre-Prompt PII Redaction** — Before building the prompt, ActivityWatch passes your daily aggregate summary through its local PII redaction filter so emails, URL paths/query strings, API tokens, and custom private patterns are scrubbed. You can inspect the exact redacted JSON payload directly inside the drawer.
-- **One-Click Rule Creation** — Click **Save Suggested Category Rule to Workspace** to add the coach's validated RegExp rule directly to your live ruleset and immediately reclassify your day's timeline.
-
-If Nimi is disconnected or no local model is configured for `local_focus_coach`, invoking the coach opens contextual Nimi guidance while keeping all local buckets, rules, and timer state completely intact.
+- **Strict `local_only: true` Routing** — The optional `local_focus_coach` AI slot declares `local_only: true` and `allowed_routes: [local]`. Nimi Runtime enforces on-device inference and never routes activity summaries to cloud or third-party APIs.
+- **Explicit Scope Selection & Pre-Prompt PII Redaction** — Before sending anything to your local model, choose the exact buckets and date in scope, inspect the redacted aggregate summary preview, and confirm approval. Sensitive emails, URL paths/query tokens, `Authorization` headers, passwords, API keys, and custom private patterns are scrubbed before prompt construction.
+- **One-Click Rule Creation** — Save any validated RegExp rule proposed by the local coach straight into your workspace ruleset.
 
 ## Privacy-Safe Cross-App Focus Integration
 
@@ -28,14 +26,14 @@ When connected to Nimi Runtime, ActivityWatch passively registers the read-only 
 
 ## Data Handling & Privacy
 
-- All event buckets, RegExp rules, redaction preferences, and timer state are persisted locally in browser storage (`localStorage`) on your device.
-- ActivityWatch makes zero direct external network requests and collects zero analytics or telemetry.
-- Exports follow the authentic `aw-buckets-export.json` structure and automatically apply your active local PII redaction filters.
+- **Loopback-by-default proxy**: The native desktop proxy allows only loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) by default, permits private LAN hosts only when explicitly authorized by the user, blocks cloud metadata and public internet hosts, and restricts proxied traffic strictly to read-only `/api/0/info`, `/api/0/buckets/*`, and `/api/0/query/` routes.
+- **Session & revocation hygiene**: Live-fetched `aw-server` activity events are held in memory only and never cached in unencrypted browser `localStorage`. On Nimi sign-out, access revocation, or account switch, all in-flight requests are aborted and loaded activity events, buckets, and AI summaries are immediately cleared while your configured server URL and local drafts are preserved across same-view transient disconnects.
+- Zero publisher external network requests, zero analytics, and zero telemetry.
 
 ## Limitations
 
-- This standalone local web studio does not install OS-level background window/AFK daemon watchers (`aw-watcher-window`, `aw-watcher-afk`) directly from the browser; instead, log focus blocks locally or import `aw-buckets-export.json` files exported from your desktop ActivityWatch watchers.
-- On-device Focus Coach responses depend on having a local text-generation model available in Nimi Runtime.
+- This desktop companion connects to your existing ActivityWatch daemon (`aw-server` / `aw-server-rust`) and OS watchers (`aw-watcher-window`, `aw-watcher-afk`, `aw-watcher-web`); it does not install background OS window/input hooks itself.
+- On-device Focus Coach responses require a local text-generation model configured in Nimi Center.
 
 ## Help & Upstream Project
 

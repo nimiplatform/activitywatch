@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Calendar,
@@ -12,7 +12,14 @@ import { ActivityWatchLogo } from '@/components/ActivityWatchLogo';
 import { CategoryRulesView } from '@/components/CategoryRulesView';
 import { FocusCoachDrawer } from '@/components/FocusCoachDrawer';
 import { PrivacyBucketsView } from '@/components/PrivacyBucketsView';
+import { ServerConnectionBar } from '@/components/ServerConnectionBar';
 import { TimelineDashboard } from '@/components/TimelineDashboard';
+import {
+  establishAwEndpoint,
+  getActivityWatchElectronHost,
+  syncAwBucketsForDay,
+  type AwEndpointConfig,
+} from '@/core/aw-client';
 import {
   computeDayAnalytics,
   listAvailableDates,
@@ -23,9 +30,10 @@ import {
   mergeImportedBuckets,
   parseImportedBucketsJson,
 } from '@/core/portability';
+import { createIsolatedSampleExportJson } from '@/core/seed';
 import {
+  clearLoadedActivityState,
   loadActivityWatchState,
-  resetActivityWatchState,
   saveActivityWatchState,
 } from '@/core/storage';
 import {
@@ -33,12 +41,15 @@ import {
   type ActiveFocusTimer,
   type ActivityWatchState,
   type AwEvent,
+  type AwServerInfo,
   type CategoryRule,
   type RedactionSettings,
 } from '@/core/types';
 import { attachActivityWatchFocusProvider } from '@/nimi/focus-provider';
 import {
-  attachPassiveNimiLifecycle,
+  createPassiveNimiLifecycleController,
+  getAccountEpoch,
+  type NimiShellElement,
   type RequireRuntimeFn,
 } from '@/nimi/runtime';
 
@@ -47,14 +58,22 @@ type ActiveTab = 'timeline' | 'rules' | 'buckets';
 export interface AppProps {
   readonly initialState?: ActivityWatchState;
   readonly requireRuntimeFn?: RequireRuntimeFn;
+  readonly shell?: NimiShellElement | null;
+  readonly fetchImpl?: typeof fetch;
 }
 
-export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
+export const App: React.FC<AppProps> = ({
+  initialState,
+  requireRuntimeFn,
+  shell,
+  fetchImpl,
+}) => {
   const [state, setState] = useState<ActivityWatchState>(
     () => initialState ?? loadActivityWatchState(),
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>('timeline');
   const [coachOpen, setCoachOpen] = useState(false);
+  const [aiResetNonce, setAiResetNonce] = useState(0);
   const [themeOverride, setThemeOverride] = useState<'auto' | 'light' | 'dark'>(
     'auto',
   );
@@ -63,10 +82,17 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     readonly message: string;
   } | null>(null);
 
+  // Live aw-server connection state
+  const [serverInfo, setServerInfo] = useState<AwServerInfo | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const activeEndpointRef = useRef<AwEndpointConfig | null>(null);
+  const syncAbortRef = useRef<AbortController | null>(null);
+
   const stateRef = useRef<ActivityWatchState>(state);
   stateRef.current = state;
 
-  // Persist local state to localStorage cleanly
+  // Persist user preferences cleanly (never caches live aw-server events into localStorage)
   useEffect(() => {
     saveActivityWatchState(state);
   }, [state]);
@@ -81,20 +107,124 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     }
   }, [themeOverride]);
 
-  // Passive Nimi v2 lifecycle & privacy-safe integration provider
-  // NEVER calls requireNimiRuntime on boot; retains all local data across transient disconnects.
+  const syncLiveEndpoint = useCallback(
+    async (endpoint: AwEndpointConfig, info: AwServerInfo, targetDate: string) => {
+      syncAbortRef.current?.abort();
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
+      const epoch = getAccountEpoch();
+
+      setSyncing(true);
+      setConnectionError(null);
+      try {
+        const result = await syncAwBucketsForDay(endpoint, {
+          date: targetDate,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || epoch !== getAccountEpoch()) {
+          return;
+        }
+        activeEndpointRef.current = endpoint;
+        setServerInfo(info);
+        setState((prev) => {
+          const dates = listAvailableDates(result.buckets);
+          return {
+            ...prev,
+            buckets: result.buckets,
+            dataSource: 'live-server',
+            serverUrl: endpoint.serverUrl,
+            allowPrivateHost: endpoint.allowPrivateHost,
+            selectedDate: dates.includes(targetDate)
+              ? targetDate
+              : (dates[0] ?? targetDate),
+          };
+        });
+        setImportNotice({
+          type: 'ok',
+          message: `Synced ${result.eventCount} live events across ${result.bucketCount} buckets from ${info.hostname} (aw-server ${info.version}).`,
+        });
+      } catch (error) {
+        if (controller.signal.aborted || epoch !== getAccountEpoch()) {
+          return;
+        }
+        setConnectionError(
+          error instanceof Error ? error.message : String(error),
+        );
+      } finally {
+        if (syncAbortRef.current === controller) {
+          syncAbortRef.current = null;
+        }
+        setSyncing(false);
+      }
+    },
+    [],
+  );
+
+  // Restore previously authorized native Electron aw-server connection if active
   useEffect(() => {
-    const detachLifecycle = attachPassiveNimiLifecycle();
+    const host = getActivityWatchElectronHost();
+    if (!host) return;
+    let cancelled = false;
+    const epoch = getAccountEpoch();
+    void host
+      .getConnection()
+      .then((saved) => {
+        if (cancelled || !saved || epoch !== getAccountEpoch()) return;
+        const endpoint: AwEndpointConfig = {
+          fetchBaseUrl: saved.proxyBaseUrl,
+          serverUrl: saved.serverUrl,
+          allowPrivateHost: saved.allowPrivateHost,
+          connectionId: saved.connectionId,
+          fetchImpl,
+        };
+        const info: AwServerInfo = {
+          hostname: saved.hostname,
+          version: saved.version,
+          testing: saved.testing,
+        };
+        void syncLiveEndpoint(endpoint, info, stateRef.current.selectedDate);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchImpl, syncLiveEndpoint]);
+
+  // Hard-cut App Shell 0.28.0 lifecycle & privacy-safe integration provider:
+  // - Revocation (`snapshot.revoked`), sign-out, or account switch IMMEDIATELY aborts in-flight
+  //   requests and clears all loaded activity events, bucket lists, and AI summaries while preserving serverUrl.
+  // - Same-view transient disconnect preserves serverUrl, rules, and local drafts.
+  useEffect(() => {
+    const lifecycle = createPassiveNimiLifecycleController({
+      shell,
+      onAbortInFlightWork: () => {
+        syncAbortRef.current?.abort();
+        syncAbortRef.current = null;
+      },
+      onAccountSessionCleared: () => {
+        syncAbortRef.current?.abort();
+        syncAbortRef.current = null;
+        activeEndpointRef.current = null;
+        setServerInfo(null);
+        setConnectionError(null);
+        setSyncing(false);
+        setImportNotice(null);
+        setAiResetNonce((n) => n + 1);
+        setState((prev) => clearLoadedActivityState(prev));
+      },
+    });
     const detachProvider = attachActivityWatchFocusProvider({
+      shell,
       reader: {
         readState: () => stateRef.current,
       },
     });
     return () => {
-      detachLifecycle();
+      lifecycle.dispose();
       detachProvider();
+      syncAbortRef.current?.abort();
     };
-  }, []);
+  }, [shell]);
 
   // Local Focus Session Timer ticker
   useEffect(() => {
@@ -128,6 +258,72 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     [state.buckets, state.rules, state.selectedDate],
   );
 
+  const handleConnectAndSync = async () => {
+    syncAbortRef.current?.abort();
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
+    const epoch = getAccountEpoch();
+
+    setSyncing(true);
+    setConnectionError(null);
+    try {
+      const { endpoint, info } = await establishAwEndpoint({
+        serverUrl: stateRef.current.serverUrl,
+        allowPrivateHost: stateRef.current.allowPrivateHost,
+        signal: controller.signal,
+        fetchImpl,
+      });
+      if (controller.signal.aborted || epoch !== getAccountEpoch()) {
+        return;
+      }
+      await syncLiveEndpoint(endpoint, info, stateRef.current.selectedDate);
+    } catch (error) {
+      if (controller.signal.aborted || epoch !== getAccountEpoch()) {
+        return;
+      }
+      activeEndpointRef.current = null;
+      setServerInfo(null);
+      setConnectionError(
+        error instanceof Error ? error.message : String(error),
+      );
+      setSyncing(false);
+    }
+  };
+
+  const handleRefreshSync = () => {
+    if (activeEndpointRef.current && serverInfo) {
+      void syncLiveEndpoint(
+        activeEndpointRef.current,
+        serverInfo,
+        stateRef.current.selectedDate,
+      );
+    } else {
+      void handleConnectAndSync();
+    }
+  };
+
+  const handleDisconnect = async () => {
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
+    activeEndpointRef.current = null;
+    setServerInfo(null);
+    setConnectionError(null);
+    setSyncing(false);
+    const host = getActivityWatchElectronHost();
+    if (host) {
+      await host.disconnect().catch(() => undefined);
+    }
+    setState((prev) => clearLoadedActivityState(prev));
+    setImportNotice(null);
+  };
+
+  const handleDateChange = (nextDate: string) => {
+    setState((prev) => ({ ...prev, selectedDate: nextDate }));
+    if (activeEndpointRef.current && serverInfo) {
+      void syncLiveEndpoint(activeEndpointRef.current, serverInfo, nextDate);
+    }
+  };
+
   const handleUpdateFocusTimer = (patch: Partial<ActiveFocusTimer>) => {
     setState((prev) => ({
       ...prev,
@@ -150,7 +346,12 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
         ? new Date(yyyy, mm - 1, dd, now.getHours(), now.getMinutes(), 0, 0)
         : now;
     const startMs = base.getTime() - durationSeconds * 1000;
-    const startDate = new Date(Math.max(new Date(base.getFullYear(), base.getMonth(), base.getDate(), 0, 0, 0).getTime(), startMs));
+    const startDate = new Date(
+      Math.max(
+        new Date(base.getFullYear(), base.getMonth(), base.getDate(), 0, 0, 0).getTime(),
+        startMs,
+      ),
+    );
 
     const newEvent: AwEvent = {
       id: `focus-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -177,6 +378,8 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
       );
       return {
         ...prev,
+        dataSource:
+          prev.dataSource === 'disconnected' ? 'imported-export' : prev.dataSource,
         buckets: {
           ...prev.buckets,
           [FOCUS_BUCKET_ID]: {
@@ -318,9 +521,11 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     });
   };
 
-  const handleResetDemoData = () => {
-    const fresh = resetActivityWatchState();
-    setState(fresh);
+  const handleClearAllLoadedBuckets = () => {
+    activeEndpointRef.current = null;
+    setServerInfo(null);
+    setConnectionError(null);
+    setState((prev) => clearLoadedActivityState(prev));
     setImportNotice(null);
   };
 
@@ -346,7 +551,7 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     } catch {
       setImportNotice({
         type: 'error',
-        message: 'Could not trigger browser download for aw-buckets-export.json.',
+        message: 'Could not trigger download for aw-buckets-export.json.',
       });
     }
   };
@@ -364,6 +569,8 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
       return {
         ...prev,
         buckets: merged,
+        dataSource:
+          prev.dataSource === 'live-server' ? 'live-server' : 'imported-export',
         selectedDate: dates.includes(prev.selectedDate)
           ? prev.selectedDate
           : (dates[0] ?? prev.selectedDate),
@@ -371,7 +578,30 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
     });
     setImportNotice({
       type: 'ok',
-      message: `Imported ${result.importedEvents} events across ${result.importedBuckets} bucket${result.importedBuckets === 1 ? '' : 's'}.`,
+      message: `Imported ${result.importedEvents} events across ${result.importedBuckets} bucket${result.importedBuckets === 1 ? '' : 's'} from aw-buckets-export.json.`,
+    });
+  };
+
+  const handleImportIsolatedSampleExport = () => {
+    const jsonText = createIsolatedSampleExportJson();
+    const result = parseImportedBucketsJson(jsonText);
+    if (!result.ok) {
+      setImportNotice({ type: 'error', message: result.error });
+      return;
+    }
+    activeEndpointRef.current = null;
+    setServerInfo(null);
+    setConnectionError(null);
+    const dates = listAvailableDates(result.buckets);
+    setState((prev) => ({
+      ...prev,
+      buckets: result.buckets,
+      dataSource: 'isolated-sample-export',
+      selectedDate: dates[0] ?? prev.selectedDate,
+    }));
+    setImportNotice({
+      type: 'ok',
+      message: `Loaded Isolated Sample Export (${result.importedEvents} synthetic events across ${result.importedBuckets} buckets — clearly separated from live aw-server data).`,
     });
   };
 
@@ -397,7 +627,6 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
         }}
       >
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-          {/* Brand Identity */}
           <div className="flex items-center gap-2.5">
             <ActivityWatchLogo size={32} />
             <div>
@@ -412,16 +641,15 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
                     color: 'var(--aw-accent)',
                   }}
                 >
-                  Local Observatory
+                  Local Companion
                 </span>
               </div>
               <p className="text-[11px]" style={{ color: 'var(--aw-text-subtle)' }}>
-                Privacy-first local time &amp; focus analytics
+                Privacy-first aw-server companion &amp; focus observatory
               </p>
             </div>
           </div>
 
-          {/* Primary Navigation */}
           <nav
             aria-label="Primary observatory views"
             className="flex items-center gap-1 rounded-xl border p-1"
@@ -476,15 +704,18 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
             </button>
           </nav>
 
-          {/* Right Controls: Date Selector, Surface Tone Toggle, On-Demand Local Focus Coach */}
           <div className="flex items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs" style={{ borderColor: 'var(--aw-border)', backgroundColor: 'var(--aw-surface-muted)' }}>
+            <label
+              className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs"
+              style={{
+                borderColor: 'var(--aw-border)',
+                backgroundColor: 'var(--aw-surface-muted)',
+              }}
+            >
               <Calendar className="h-3.5 w-3.5" style={{ color: 'var(--aw-text-subtle)' }} />
               <select
                 value={state.selectedDate}
-                onChange={(e) =>
-                  setState((prev) => ({ ...prev, selectedDate: e.target.value }))
-                }
+                onChange={(e) => handleDateChange(e.target.value)}
                 aria-label="Select activity date"
                 className="aw-mono bg-transparent text-xs outline-none"
                 style={{ color: 'var(--aw-text)' }}
@@ -535,6 +766,28 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
 
       {/* Workspace Body */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-5 sm:px-6">
+        <ServerConnectionBar
+          serverUrl={state.serverUrl}
+          allowPrivateHost={state.allowPrivateHost}
+          dataSource={state.dataSource}
+          serverInfo={serverInfo}
+          bucketCount={Object.keys(state.buckets).length}
+          eventCount={analytics.totalEventCount}
+          syncing={syncing}
+          connectionError={connectionError}
+          onServerUrlChange={(serverUrl) =>
+            setState((prev) => ({ ...prev, serverUrl }))
+          }
+          onAllowPrivateHostChange={(allowPrivateHost) =>
+            setState((prev) => ({ ...prev, allowPrivateHost }))
+          }
+          onConnectAndSync={() => void handleConnectAndSync()}
+          onRefreshSync={handleRefreshSync}
+          onDisconnect={() => void handleDisconnect()}
+          onImportBucketsFile={handleImportBucketsFile}
+          onImportIsolatedSampleExport={handleImportIsolatedSampleExport}
+        />
+
         {activeTab === 'timeline' && (
           <TimelineDashboard
             buckets={state.buckets}
@@ -573,7 +826,7 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
             onDeleteEvent={handleDeleteEvent}
             onPurgeTimeRange={handlePurgeTimeRange}
             onClearBucket={handleClearBucket}
-            onResetDemoData={handleResetDemoData}
+            onClearAllLoadedBuckets={handleClearAllLoadedBuckets}
           />
         )}
       </main>
@@ -583,6 +836,7 @@ export const App: React.FC<AppProps> = ({ initialState, requireRuntimeFn }) => {
         open={coachOpen}
         state={state}
         analytics={analytics}
+        resetNonce={aiResetNonce}
         onClose={() => setCoachOpen(false)}
         onSaveSuggestedRule={handleSaveRule}
         requireRuntimeFn={requireRuntimeFn}

@@ -315,10 +315,6 @@ export function dispatchActivityWatchFocusOperation(
   throw new Error('ACTIVITYWATCH_UNSUPPORTED_OPERATION');
 }
 
-/**
- * Resolves the integration provider directly from `scope.client.integration`
- * without importing runtime code from `@nimiplatform/sdk`.
- */
 export function resolveActivityWatchIntegrationProvider(
   scope: NimiAppScope,
 ): NimiAppIntegrationProvider | null {
@@ -337,10 +333,6 @@ export function resolveActivityWatchIntegrationProvider(
   return null;
 }
 
-/**
- * On-demand runtime helper for integration checks, omitting `action`
- * because `NimiRequireRuntimeAction` does not declare an integration action.
- */
 export async function requireActivityWatchIntegrationRuntime(options: {
   readonly silent?: boolean;
   readonly signal?: AbortSignal;
@@ -417,8 +409,9 @@ export async function serveActivityWatchFocusIntegrationScope(
 }
 
 /**
- * Passively attaches to `<nimi-shell>` and registers `io.github.nimiplatform.activitywatch.focus.v1`
- * whenever a connected Runtime scope exposes `scope.client.integration`.
+ * Passively attaches to `<nimi-shell>` via App Shell 0.28.0 `snapshot.revoked` and
+ * `snapshot.view?.scope`, registering `io.github.nimiplatform.activitywatch.focus.v1`
+ * only when a non-revoked live Runtime scope exposes `scope.client.integration`.
  */
 export function attachActivityWatchFocusProvider(options: {
   readonly shell?: NimiShellElement | null;
@@ -439,8 +432,11 @@ export function attachActivityWatchFocusProvider(options: {
     activeScopeRef = null;
   };
 
-  const startForScope = (scope: NimiAppScope | null | undefined): void => {
+  const syncFromShell = (shell: NimiShellElement): void => {
     if (disposed) return;
+    const snapshot = shell.snapshot;
+    const scope =
+      snapshot && !snapshot.revoked ? snapshot.view?.scope ?? null : null;
     if (!scope || scope.signal.aborted) {
       stopCurrent();
       return;
@@ -471,26 +467,18 @@ export function attachActivityWatchFocusProvider(options: {
       });
   };
 
-  const onScopeChange = (event: Event): void => {
-    const detail = (event as CustomEvent<{ scope?: NimiAppScope | null }>).detail;
-    startForScope(detail?.scope ?? null);
-  };
-
-  const onDisconnected = (): void => {
-    stopCurrent();
-  };
-
-  const onRevoked = (): void => {
-    stopCurrent();
+  const onSnapshotEvent = (): void => {
+    if (boundShell) {
+      syncFromShell(boundShell);
+    }
   };
 
   const bind = (shell: NimiShellElement): void => {
     if (disposed || boundShell === shell) return;
     boundShell = shell;
-    shell.addEventListener('nimi:scope-change', onScopeChange);
-    shell.addEventListener('nimi:disconnected', onDisconnected);
-    shell.addEventListener('nimi:revoked', onRevoked);
-    startForScope(shell.scope);
+    shell.addEventListener('nimi:ready', onSnapshotEvent);
+    shell.addEventListener('nimi:state-change', onSnapshotEvent);
+    syncFromShell(shell);
   };
 
   const immediate = options.shell ?? getNimiShell();
@@ -506,9 +494,8 @@ export function attachActivityWatchFocusProvider(options: {
     disposed = true;
     stopCurrent();
     if (boundShell) {
-      boundShell.removeEventListener('nimi:scope-change', onScopeChange);
-      boundShell.removeEventListener('nimi:disconnected', onDisconnected);
-      boundShell.removeEventListener('nimi:revoked', onRevoked);
+      boundShell.removeEventListener('nimi:ready', onSnapshotEvent);
+      boundShell.removeEventListener('nimi:state-change', onSnapshotEvent);
       boundShell = null;
     }
   };

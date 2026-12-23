@@ -37,7 +37,7 @@ interface PrivacyBucketsViewProps {
     toTime: string,
   ) => number;
   readonly onClearBucket: (bucketId: string) => void;
-  readonly onResetDemoData: () => void;
+  readonly onClearAllLoadedBuckets: () => void;
 }
 
 export const PrivacyBucketsView: React.FC<PrivacyBucketsViewProps> = ({
@@ -49,7 +49,7 @@ export const PrivacyBucketsView: React.FC<PrivacyBucketsViewProps> = ({
   onDeleteEvent,
   onPurgeTimeRange,
   onClearBucket,
-  onResetDemoData,
+  onClearAllLoadedBuckets,
 }) => {
   const bucketList = useMemo(() => Object.values(buckets), [buckets]);
   const [activeBucketId, setActiveBucketId] = useState<string>(
@@ -301,12 +301,13 @@ export const PrivacyBucketsView: React.FC<PrivacyBucketsViewProps> = ({
 
           <button
             type="button"
-            onClick={onResetDemoData}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:border-[var(--aw-accent)]"
+            onClick={onClearAllLoadedBuckets}
+            data-testid="aw-clear-loaded-buckets-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:border-[var(--aw-danger)]"
             style={{ borderColor: 'var(--aw-border-strong)' }}
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset Demo Buckets</span>
+            <span>Clear Loaded Buckets</span>
           </button>
         </div>
 

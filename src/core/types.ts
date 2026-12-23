@@ -23,6 +23,28 @@ export interface AwBucket {
   readonly events: readonly AwEvent[];
 }
 
+export interface AwServerInfo {
+  readonly hostname: string;
+  readonly version: string;
+  readonly testing: boolean;
+  readonly device_id?: string;
+}
+
+export type AwDataSource =
+  | 'disconnected'
+  | 'live-server'
+  | 'imported-export'
+  | 'isolated-sample-export';
+
+export interface AwConnectionMetadata {
+  readonly serverUrl: string;
+  readonly allowPrivateHost: boolean;
+  readonly proxyBaseUrl: string | null;
+  readonly connectionId: string | null;
+  readonly info: AwServerInfo | null;
+  readonly connectedAt: string | null;
+}
+
 export interface CategoryRule {
   readonly id: string;
   /** Hierarchical category segments, e.g. ["Work", "Coding"] -> "Work > Coding". */
@@ -60,6 +82,9 @@ export interface ActivityWatchState {
   readonly redaction: RedactionSettings;
   readonly selectedDate: string;
   readonly focusTimer: ActiveFocusTimer;
+  readonly dataSource: AwDataSource;
+  readonly serverUrl: string;
+  readonly allowPrivateHost: boolean;
 }
 
 export interface CategoryClassification {

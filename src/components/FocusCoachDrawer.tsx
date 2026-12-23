@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   CheckCircle2,
@@ -27,6 +27,7 @@ interface FocusCoachDrawerProps {
   readonly open: boolean;
   readonly state: ActivityWatchState;
   readonly analytics: DayAnalytics;
+  readonly resetNonce?: number;
   readonly onClose: () => void;
   readonly onSaveSuggestedRule: (rule: CategoryRule) => void;
   readonly requireRuntimeFn?: RequireRuntimeFn;
@@ -36,12 +37,16 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
   open,
   state,
   analytics,
+  resetNonce = 0,
   onClose,
   onSaveSuggestedRule,
   requireRuntimeFn,
 }) => {
+  const bucketIds = useMemo(() => Object.keys(state.buckets), [state.buckets]);
+  const [selectedBucketIds, setSelectedBucketIds] = useState<string[]>(bucketIds);
+  const [redactionApproved, setRedactionApproved] = useState(false);
   const [promptInput, setPromptInput] = useState('');
-  const [showContext, setShowContext] = useState(false);
+  const [showContext, setShowContext] = useState(true);
   const [running, setRunning] = useState(false);
   const [streamPreview, setStreamPreview] = useState('');
   const [advice, setAdvice] = useState<ParsedFocusCoachAdvice | null>(null);
@@ -49,14 +54,53 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  // Keep selectedBucketIds aligned with currently loaded buckets
+  useEffect(() => {
+    setSelectedBucketIds((prev) => {
+      const kept = prev.filter((id) => bucketIds.includes(id));
+      if (kept.length > 0) return kept;
+      return bucketIds;
+    });
+    setRedactionApproved(false);
+  }, [bucketIds, state.selectedDate]);
+
+  // Immediately clear all AI outputs & abort in-flight work on revocation / sign-out / account switch
+  useEffect(() => {
+    if (resetNonce === 0) return;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setRunning(false);
+    setStreamPreview('');
+    setAdvice(null);
+    setErrorMessage(null);
+    setSavedNotice(null);
+    setRedactionApproved(false);
+  }, [resetNonce]);
+
   const redactedContext = useMemo(
-    () => buildPrivacySafeCoachContext(state, analytics),
-    [state, analytics],
+    () =>
+      buildPrivacySafeCoachContext(state, analytics, {
+        selectedBucketIds,
+      }),
+    [state, analytics, selectedBucketIds],
   );
 
   if (!open) return null;
 
+  const toggleBucketScope = (bucketId: string) => {
+    setSelectedBucketIds((prev) =>
+      prev.includes(bucketId)
+        ? prev.filter((id) => id !== bucketId)
+        : [...prev, bucketId],
+    );
+    setRedactionApproved(false);
+  };
+
+  const canGenerate =
+    !running && selectedBucketIds.length > 0 && redactionApproved;
+
   const handleGenerate = async () => {
+    if (!canGenerate) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -70,6 +114,7 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
     const outcome = await runLocalFocusCoach({
       state,
       analytics,
+      selectedBucketIds,
       userPrompt: promptInput.trim() || SAMPLE_COACH_PROMPT,
       signal: controller.signal,
       onDelta: (_delta, accumulated) => {
@@ -97,7 +142,6 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
         setStreamPreview(outcome.partialText);
       }
     } else if (outcome.status === 'connection-required') {
-      // `<nimi-shell>` slides out contextual Nimi Center local-model guidance without noisy errors.
       setErrorMessage(null);
     }
   };
@@ -188,7 +232,53 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
           <nimi-model-pill slot-id={LOCAL_FOCUS_COACH_SLOT_ID}></nimi-model-pill>
         </div>
 
-        {/* Inspectable Redacted Context */}
+        {/* Step 1: Explicit Bucket & Date Scope Selection */}
+        <div
+          className="space-y-2 rounded-lg border p-3.5"
+          style={{ borderColor: 'var(--aw-border)' }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold">
+              1. Explicit Scope Selection (Date: {state.selectedDate})
+            </span>
+            <span className="aw-mono text-[10px]" style={{ color: 'var(--aw-text-subtle)' }}>
+              {selectedBucketIds.length}/{bucketIds.length} buckets
+            </span>
+          </div>
+          {bucketIds.length === 0 ? (
+            <p className="text-[11px]" style={{ color: 'var(--aw-text-subtle)' }}>
+              No buckets loaded. Connect to your local aw-server or import a bucket JSON file first.
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {bucketIds.map((id) => {
+                const checked = selectedBucketIds.includes(id);
+                return (
+                  <label
+                    key={id}
+                    className="aw-mono inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[10px]"
+                    style={{
+                      borderColor: checked ? 'var(--aw-accent)' : 'var(--aw-border)',
+                      backgroundColor: checked
+                        ? 'var(--aw-accent-soft)'
+                        : 'var(--aw-surface-muted)',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleBucketScope(id)}
+                      data-testid={`aw-ai-bucket-scope-${id}`}
+                    />
+                    <span>{id}</span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Step 2: Inspectable Redacted Context Preview + Explicit Authorization */}
         <div className="rounded-lg border" style={{ borderColor: 'var(--aw-border)' }}>
           <button
             type="button"
@@ -198,7 +288,7 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="h-3.5 w-3.5" style={{ color: 'var(--aw-accent)' }} />
               <span>
-                Inspect Redacted Local Summary ({redactedContext.redactionsApplied} PII fields scrubbed)
+                2. Redaction Preview ({redactedContext.redactionsApplied} sensitive fields scrubbed)
               </span>
             </span>
             {showContext ? (
@@ -209,7 +299,8 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
           </button>
           {showContext && (
             <pre
-              className="aw-mono max-h-44 overflow-auto border-t p-3 text-[10px] leading-relaxed"
+              data-testid="aw-ai-redaction-preview"
+              className="aw-mono max-h-40 overflow-auto border-t p-3 text-[10px] leading-relaxed"
               style={{
                 borderColor: 'var(--aw-border)',
                 backgroundColor: 'var(--aw-surface-muted)',
@@ -219,6 +310,25 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
               {JSON.stringify(redactedContext, null, 2)}
             </pre>
           )}
+          <label
+            className="flex cursor-pointer items-start gap-2 border-t px-3.5 py-2.5 text-[11px]"
+            style={{
+              borderColor: 'var(--aw-border)',
+              backgroundColor: 'var(--aw-surface-muted)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={redactionApproved}
+              onChange={(e) => setRedactionApproved(e.target.checked)}
+              disabled={selectedBucketIds.length === 0}
+              data-testid="aw-ai-approve-redaction"
+              className="mt-0.5"
+            />
+            <span>
+              I reviewed the selected bucket scope and redacted summary for strictly local on-device analysis.
+            </span>
+          </label>
         </div>
 
         {/* Sample Prompt Chip */}
@@ -259,9 +369,9 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
           <button
             type="button"
             onClick={() => void handleGenerate()}
-            disabled={running}
+            disabled={!canGenerate}
             data-testid="aw-ai-generate-btn"
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-xs font-semibold text-white transition hover:opacity-95 disabled:opacity-60"
+            className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-xs font-semibold text-white transition hover:opacity-95 disabled:opacity-50"
             style={{ backgroundColor: 'var(--aw-accent)' }}
           >
             <Sparkles className="h-4 w-4" />
@@ -336,7 +446,7 @@ export const FocusCoachDrawer: React.FC<FocusCoachDrawerProps> = ({
 
         {/* Parsed Advice + 1-Click Save Suggested Category Rule */}
         {advice && (
-          <div className="space-y-3">
+          <div className="space-y-3" data-testid="aw-ai-result">
             <div
               className="space-y-3 rounded-xl border p-4"
               style={{
