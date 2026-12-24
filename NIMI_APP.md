@@ -37,6 +37,6 @@ When connected to Nimi Runtime, ActivityWatch passively registers the read-only 
 
 ## Help & Upstream Project
 
-- ActivityWatch Nimi adaptation & issue tracker: https://github.com/nimiplatform/activitywatch/issues
+- [Nimi fork](https://github.com/nimiplatform/activitywatch) · [Report an issue](https://github.com/nimiplatform/nimi/issues)
 - Upstream ActivityWatch project (MPL-2.0 License): https://github.com/ActivityWatch/activitywatch
 - ActivityWatch documentation: https://docs.activitywatch.net/
